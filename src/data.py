@@ -1,0 +1,918 @@
+#!/usr/bin/env python3
+# coding=utf-8
+
+import os
+import sys
+import json
+import re
+import pickle
+from hashlib import sha256
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from typing import NamedTuple
+from unicodedata import normalize
+from sklearn.model_selection import GroupKFold
+from torch.utils.data import TensorDataset
+import torch
+import platform
+import numpy as np
+from torch.utils import data
+from sklearn.utils import shuffle
+from utils import *
+
+
+ROOT = Path(__file__).resolve().parents[1]
+ASSETS = ROOT / "data" / "kqap"
+LABEL_IDS = {"diagnosis": (1, 2, 3, 4), "inspection": (5, 6, 7, 8)}
+TAG_ALIASES = {"ACobj": "ARprop", "ACsobj": "SRprop"}
+SPAN = re.compile(r"\[([^\[\]]+)/([A-Za-z]+)\]")
+
+
+class Span(NamedTuple):
+    text: str
+    tag: str
+
+
+def parse_spans(annotation):
+    return [Span(word, TAG_ALIASES.get(tag, tag)) for word, tag in SPAN.findall(annotation)]
+
+
+def question_spans(mode, spans):
+    """Normalize tag aliases and trim answers from inspection clauses."""
+    if mode not in LABEL_IDS:
+        raise ValueError("未知的查询入口")
+    result = []
+    for word, tag in spans:
+        if mode == "inspection":
+            if tag == "cmp" and (word in ("是", "包括", "为") or "什么" in word or "哪些" in word):
+                if any(s.tag == "Rprop" for s in result):
+                    break
+        result.append(Span(word, TAG_ALIASES.get(tag, tag)))
+        if mode == "inspection" and re.search(r"(?:检验|检测|检查|测量)(?:方法|方式|数量)$", word):
+            break
+    if not result:
+        raise ValueError("未识别到可用于模板选择的语义成分")
+    return result
+
+
+def feature_sequence(spans):
+    """Encode roles in order, collapsing consecutive property tags."""
+    roles = []
+    for word, tag in spans:
+        if tag == "prop" and roles[-1:] == ["prop"]:
+            continue
+        if tag in ("ARprop", "SRprop"):
+            # One span, such as 端部有凸缘支座板, can encode both a subject and a predicate.
+            if re.fullmatch(r".+?(?:设有|装有|带有|有).+", word):
+                roles.extend(("obj", "cmp"))
+            # Both spellings occur for the same condition in the two annotated corpora.
+            tag = "qualifier"
+        roles.append(tag)
+    return roles
+
+
+class Sentence(NamedTuple):
+    tokens: tuple
+    tags: tuple
+
+
+class EncodedCorpus(TensorDataset):
+    """Keep the source position of each labeled WordPiece alongside the training tensors."""
+
+    def __init__(self, ids, attention, targets, token_sources):
+        super().__init__(ids, attention, targets)
+        self.token_sources = token_sources
+
+
+def read_corpus(path, labels):
+    samples = []
+    if not labels or len(labels) != len(set(labels)):
+        raise ValueError("BIO 标签表为空或含有重复标签")
+    for line_no, line in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), 1):
+        tokens, tags = [], []
+        for field in line.split():
+            token, separator, tag = field.rpartition("/")
+            if not separator or not token or tag not in labels:
+                raise ValueError(f"{path.name} 第 {line_no} 行含无效的字符/标签 {field!r}")
+            tokens.append(token)
+            tags.append(tag)
+        if not tokens:
+            raise ValueError(f"{path.name} 第 {line_no} 行缺少标注")
+        samples.append(Sentence(tuple(tokens), tuple(tags)))
+    return samples
+
+
+def five_folds(samples, seed):
+    groups = [normalize("NFKC", "".join(row.tokens)).casefold() for row in samples]
+    distinct = len(set(groups))
+    if distinct < 5:
+        raise ValueError("五折交叉验证至少需要五个不同的句子")
+    checksum = sha256()
+    for row in samples:
+        line = " ".join(f"{token}/{tag}" for token, tag in zip(row.tokens, row.tags))
+        checksum.update((line + "\n").encode("utf-8"))
+    splitter = GroupKFold(n_splits=5, shuffle=True, random_state=seed)
+    folds = []
+    for number, (_, validation) in enumerate(splitter.split(groups, groups=groups), 1):
+        folds.append({"fold": number, "validation_ids": (validation + 1).tolist()})
+    return {"seed": seed, "samples": len(samples), "distinct_texts": distinct,
+            "corpus_sha256": checksum.hexdigest(), "folds": folds}
+
+
+def fold_indices(sample_count, fold):
+    validation = [n - 1 for n in fold["validation_ids"]]
+    held_out = set(validation)
+    return [n for n in range(sample_count) if n not in held_out], validation
+
+
+def encode_corpus(samples, labels, tokenizer, max_length):
+    """Align BIO tags using the tokenizer's word IDs. Ignore padding and special tokens."""
+    batch = tokenizer([list(row.tokens) for row in samples], is_split_into_words=True,
+                      padding=True, truncation=False, return_tensors="pt")
+    lengths = batch.attention_mask.sum(1)
+    if lengths.max().item() > max_length:
+        number = int(lengths.argmax()) + 1
+        raise ValueError(f"第 {number} 条有 {int(lengths.max())} 个 token，超过 --sql {max_length}")
+    label_ids = {name: i for i, name in enumerate(labels)}
+    targets = torch.full_like(batch.input_ids, -1)
+    token_sources = []
+    for i, row in enumerate(samples):
+        word_ids = batch.word_ids(i)
+        if {j for j in word_ids if j is not None} != set(range(len(row.tokens))):
+            raise ValueError(f"分词器跳过了第 {i + 1} 条的标注字符")
+        pieces = batch.tokens(i)
+        sources = []
+        for pos, word in enumerate(word_ids):
+            if word is None:
+                continue
+            tag = row.tags[word]
+            if pos > 0 and word_ids[pos - 1] == word and tag.startswith("B-"):
+                tag = "I-" + tag[2:]
+            targets[i, pos] = label_ids[tag]
+            sources.append((word + 1, row.tokens[word], pieces[pos]))
+        token_sources.append(sources)
+    return EncodedCorpus(batch.input_ids, batch.attention_mask, targets, token_sources)
+
+
+class Corpus:
+    def __init__(self, data_dir, max_sql=125, is_test=False, fold=1, seed=2020,
+                 corpus_filename="bert_bio.txt", tag_filename="tags.txt"):
+        from transformers import BertTokenizerFast
+
+        self.data_dir = data_dir
+        self.tag_filename = tag_filename
+        self.tokenizer = BertTokenizerFast.from_pretrained(
+            str(Path(__file__).resolve().parents[1] / "bert-base-chinese"), do_lower_case=False)
+        self.max_sql = max_sql
+        self.tags = self.get_tags()
+        self.tag2idx = {tag: idx for idx, tag in enumerate(self.tags)}
+        self.idx2tag = dict(enumerate(self.tags))
+        if is_test:
+            self.test_dataset = TextDataSet(self.load_test_data())
+            return
+        if fold not in range(1, 6):
+            raise ValueError("fold 取值为 1 至 5")
+        samples = read_corpus(Path(data_dir) / corpus_filename, self.tags)
+        manifest = five_folds(samples, seed)
+        training, validation = fold_indices(len(samples), manifest["folds"][fold - 1])
+        self._indices = {"train": training, "val": validation}
+        self._encoded = encode_corpus(samples, self.tags, self.tokenizer, max_sql)
+        self.train_dataset = TextDataSet(self.load_data("train"))
+        self.val_dataset = TextDataSet(self.load_data("val"))
+
+    def ids_to_tags(self, ids):
+        if isinstance(ids, torch.Tensor):
+            ids = ids.detach().cpu().numpy()
+        tags = []
+        for id in ids:
+            tags.append(self.idx2tag[id])
+        return tags
+
+    def tags_to_ids(self, tags):
+        ids = []
+        for tag in tags:
+            ids.append(self.tag2idx[tag])
+        return ids
+
+    def get_tags(self):
+        return (Path(self.data_dir) / self.tag_filename).read_text(encoding="utf-8-sig").splitlines()
+
+    def load_data(self, data_type="train"):
+        indices = self._indices[data_type]
+        keys = ("token_ids", "att_mask", "tag_ids")
+        return {key: values[indices] for key, values in zip(keys, self._encoded.tensors)}
+
+    def load_test_data(self):
+        """ test data: no label/tag
+        :return:
+            sen_token_ids: list of sentences, represented by token id. [[101,102,...],[200,300,...],...]
+            sen_att_mask:
+        """
+        test_data_dir = os.path.join(self.data_dir, 'test')
+
+        lines = []
+        fns = os.listdir(test_data_dir)
+        for fn in fns:
+            if not fn.endswith('.txt'):
+                continue
+            ffn = os.path.join(test_data_dir, fn)
+            with open(ffn, 'r', encoding='utf8') as fp:
+                lines1 = fp.readlines()
+                lines1 = [l for l in lines1 if l.strip()]
+                lines.extend(lines1)
+
+        def clean_seq(seq_):
+            # 第一个空格之前，如果全是ASCII（如‘1.2.3 ’），则删掉
+            if ' ' in seq_:
+                i = seq_.index(' ')
+                if all(ord(c) < 128 for c in seq_[:i]):
+                    seq_ = seq_[i + 1:]
+
+            seq_ = seq_.replace(' ', '')
+            return seq_
+
+        for i in range(len(lines)):
+            lines[i] = clean_seq(lines[i])
+
+        _sen_tokens = self.tokenizer(lines, max_length=self.max_sql, padding='max_length', truncation=True)
+        sen_token_ids = torch.tensor(_sen_tokens['input_ids'], dtype=torch.long)
+        sen_att_mask = torch.tensor(_sen_tokens['attention_mask'], dtype=torch.float)
+        # CLS_token_id = self.tokenizer.convert_tokens_to_ids(['[CLS]'])[0]  # 101
+
+        d = {'token_ids': sen_token_ids, 'att_mask': sen_att_mask}
+        return d
+
+    def check_tags_stratify(self, print_result=False):
+        import pandas as pd
+
+        t = self.train_dataset.sen_tag_ids.numpy().reshape(-1)
+        v = self.val_dataset.sen_tag_ids.numpy().reshape(-1)
+        tv = np.concatenate((t, v))
+        tags = {'tag-id': [], 'tag': [], 'count-all': [], 'count-train': [], 'count-val': [], 'train-val-ratio': []}
+        for i in range(len(self.tags)):
+            tags['tag-id'].append(i)
+            tags['tag'].append(self.idx2tag[i])
+            tags['count-all'].append(np.sum(tv == i))
+            tags['count-train'].append(np.sum(t == i))
+            tags['count-val'].append(np.sum(v == i))
+            tags['train-val-ratio'].append(round(tags['count-train'][-1] / tags['count-val'][-1], 1))
+
+        tags_df = pd.DataFrame(tags)
+        if print_result:
+            print(tags_df)
+            print(f"Min, Max of train-val-ratio: {min(tags_df['train-val-ratio'])}, {max(tags_df['train-val-ratio'])}")
+
+        check_pass = True
+        if 0 in tags_df['count-val'].to_numpy() or 0 in tags_df['count-train'].to_numpy():
+            check_pass = False
+
+        return check_pass, tags_df
+
+    def get_token_ids_bool_mask(self, token_ids: torch.Tensor):
+        cls_id, pad_id, sep_id = self.tokenizer.convert_tokens_to_ids(['[CLS]', '[PAD]', '[SEP]'])  # 101,0,102
+        mask = ((token_ids != pad_id).float() * (token_ids != cls_id).float() * (token_ids != sep_id).float()).bool()
+        return mask
+
+    def render_seq_labels(self, seq, label, pred, mark_down=False):
+        # if (label is None) and (pred is None):
+        #     return ''.join(seq)
+
+        if isinstance(seq, torch.Tensor):
+            mask = label >= 0 if label is not None else self.get_token_ids_bool_mask(seq)
+
+            seq = self.tokenizer.convert_ids_to_tokens(seq.masked_select(mask))
+            if label is not None:
+                label = self.ids_to_tags(label.masked_select(mask))
+            if pred is not None:
+                pred = self.ids_to_tags(pred.masked_select(mask))
+
+        if label is not None:
+            label_iit = label_bio_to_iit(label, seq)
+            label_str = self._render_seq_label(seq, label_iit, mark_down)
+        else:
+            label_str = None
+
+        if pred is not None:
+            pred_iit = label_bio_to_iit(pred, seq)
+            pred_str = self._render_seq_label(seq, pred_iit, mark_down)
+        else:
+            pred_str = None
+
+        seq_str = ''.join(seq).replace('[', '<').replace(']', '>')
+        return label_str, pred_str, seq_str
+
+    def _render_seq_label(self, seq, label, mark_down=False):
+        """
+        :param seq: list of char
+        :param label: label_iit
+        :return: e.g., [水带/obj]，在设计工作压力下其[轴向延伸率/prop]
+        """
+        seq = seq.copy()
+        for i in range(len(seq)):
+            seq[i] = seq[i].replace('[', '<').replace(']', '>')
+
+        for i, j, tag in label:
+            s = seq[i] if j <= i + 1 else ''.join(seq[i:j])
+            if mark_down:
+                seq[i] = f' `{s}/{tag}` '
+            else:
+                seq[i] = f'[{s}/{tag}]'
+
+            if j > i + 1:
+                for k in range(i + 1, j):
+                    seq[k] = ''
+
+        return (''.join(seq)).strip()
+
+    def _render_seq_label_lines(self, seq, label):
+        seq = seq.copy()
+        for i in range(len(seq)):
+            seq[i] = seq[i].replace('[', '<').replace(']', '>')
+
+        seq_lb = []
+        for i, j, tag in label:
+            seq_lb.append(''.join(seq[i:j]) + ' ' + tag)
+
+        return '\n'.join(seq_lb)
+
+
+class TextDataSet(data.Dataset):
+    def __init__(self, data: dict):
+        self.sen_token_ids = data['token_ids']
+        self.sen_att_mask = data['att_mask']
+        if 'tag_ids' in data:  # consider test data
+            self.sen_tag_ids = data['tag_ids']
+
+        self.len = len(self.sen_token_ids)
+
+    def __len__(self):
+        return self.len
+
+    def __getitem__(self, index):
+        if hasattr(self, 'sen_tag_ids'):
+            return self.sen_token_ids[index], self.sen_att_mask[index], self.sen_tag_ids[index]
+
+        return self.sen_token_ids[index], self.sen_att_mask[index]
+
+
+def get_data_loader(data_dir, batch_size, max_sql=125, enable_save=False, check_stratify=True,
+                    shuffle_train=True, fold=1, seed=2020, corpus_filename="bert_bio.txt",
+                    tag_filename="tags.txt"):
+    """Return one fold of the same partition used by the BERT five-fold training entry."""
+    options = dict(fold=fold, seed=seed, corpus_filename=corpus_filename, tag_filename=tag_filename)
+    if enable_save:
+        directory = Path(data_dir)
+        digest = sha256((directory / corpus_filename).read_bytes())
+        digest.update((directory / tag_filename).read_bytes())
+        corpus_path = directory / f"corpus-5fold-v2-{fold}-{seed}-{max_sql}-{digest.hexdigest()}.dat"
+        if corpus_path.exists():
+            with corpus_path.open("rb") as stream:
+                corpus = pickle.load(stream)
+        else:
+            corpus = Corpus(data_dir, max_sql, **options)
+            stream = NamedTemporaryFile(dir=directory, delete=False)
+            temporary = Path(stream.name)
+            try:
+                with stream:
+                    pickle.dump(corpus, stream)
+                temporary.replace(corpus_path)
+            finally:
+                temporary.unlink(missing_ok=True)
+    else:
+        corpus = Corpus(data_dir, max_sql, **options)
+
+    if check_stratify:
+        check, tags_df = corpus.check_tags_stratify()
+        assert check, f'Check tags stratify failed. try another random_sate in shuffle for data\n{tags_df}'
+
+    num_workers = 0 if 'Windows' in platform.platform() else 4
+    train_data_loader = data.DataLoader(dataset=corpus.train_dataset, batch_size=batch_size,
+                                        shuffle=shuffle_train, num_workers=num_workers, drop_last=False)
+    val_data_loader = data.DataLoader(dataset=corpus.val_dataset, batch_size=batch_size,
+                                      shuffle=False, num_workers=num_workers, drop_last=False)
+
+    return train_data_loader, val_data_loader, corpus
+
+
+def get_test_data_loader(data_dir, batch_size, max_sql=125):
+    """Return the test loader (token IDs and attention masks) and its corpus."""
+    corpus = Corpus(data_dir, max_sql, is_test=True)
+
+    num_workers = 0 if 'Windows' in platform.platform() else 4
+    test_data_loader = data.DataLoader(dataset=corpus.test_dataset, batch_size=batch_size,
+                                       shuffle=False, num_workers=num_workers, drop_last=False)
+
+    return test_data_loader, corpus
+
+
+# Process
+def process_xiaofang_data(data_dir=r'D:\\xiaofang'):
+    def json_to_doc(doc_js):
+        """ keys: content (& name, about, code)
+        keys in content: body (& explain, title, strong, hasChildren, chapter)
+        """
+
+        def process_txt(txt: str):
+            """
+            1) XXX\n\u003csup\u003e2\u003c/sup\u003e -----> XXX\n<sup>2</sup> -----> XXX2
+            2) remove <img> tag
+            3) clean redundant \n
+            """
+            if txt.strip() == '':
+                return ''
+
+            if '<img>' in txt:
+                txt = txt.replace('<img>', '')
+
+            if '<' in txt:
+                txt = re.sub(r'\n<(sub|sup)>(.*)</(sub|sup)>', r'\2', txt)
+                txt = re.sub(r'<(sub|sup)>(.*)</(sub|sup)>', r'\2', txt)
+            txt = txt.replace('m\n2', 'm2')
+
+            if txt.endswith('\n'):
+                txt = txt.strip() + '\n'
+            txt = txt.replace('\n\n\n', '\n\n')
+
+            return txt
+
+        # doc_s = [doc_js['name'], '\n']  # use list instead of str concat, for performance
+        # if 'about' in doc_js:
+        #     doc_s.extend([doc_js['about'], '\n'])
+        doc_s = []
+        if 'content' in doc_js and isinstance(doc_js['content'], list):
+            for content in doc_js['content']:
+                if 'body' in content:
+                    doc_s.append('\n')
+                    doc_s.append(process_txt(content['body']))
+
+        doc = ''.join(doc_s)
+        doc = doc.replace('\n\n\n\n\n\n', '\n\n').replace('\n\n\n\n', '\n\n').replace('\n\n\n', '\n\n')
+
+        return doc
+
+    docs = []
+    doc_sep = '\n\n#=====\n\n'
+
+    folders = os.listdir(data_dir)
+    for fd in folders:
+        if fd not in ['0', '1', '2', '3']:
+            continue
+        fd = os.path.join(data_dir, fd)
+        json_paths = os.listdir(fd)
+        for json_path in json_paths:
+            with open(os.path.join(fd, json_path), 'r', encoding='utf8') as f:
+                doc_js = json.load(f)
+            docs.append(json_to_doc(doc_js))
+
+    docs = np.array(docs)
+    np.random.shuffle(docs)
+
+    with open(os.path.join(data_dir, 'processed/xiaofang.txt'), 'w', encoding='utf8') as f:
+        for doc in docs:
+            f.write(doc_sep)
+            f.write(doc)
+
+
+def select_xiaofang_sentence(data_dir=r'D:\\xiaofang'):
+    doc = open(os.path.join(data_dir, 'xiaofang.txt'), 'r', encoding='utf8').read()
+    doc = doc.replace('\n#=====\n', '。\n').replace('\n\n', '。\n').replace('\n', ' ')
+    sents = re.split('[。？！]', doc)
+    sents = [s.strip() + '\n' for s in sents if s.strip()]
+    with open(os.path.join(data_dir, 'sentences.txt'), 'w', encoding='utf8') as f:
+        f.writelines(sents)
+
+    cmp_rels = '等于 大于 小于 大于等于 小于等于 大于或等于 小于或等于 不大于 不小于 高于 低于 不超过'.split()
+    for i in range(len(sents) - 1, -1, -1):
+        if '；' in sents[i]:  # split ';'
+            sents[i] = sents[i].split('；')[0] + '\n'
+        if not any([cr in sents[i] for cr in cmp_rels]):
+            del sents[i]
+    sents = list(set(sents)) # 去重
+
+    with open(os.path.join(data_dir, 'sentences_sel/sentences_sel_all.txt'), 'w', encoding='utf8') as f:
+        f.writelines(sents)
+    n_file = 11
+    n_line = int(len(sents) / n_file)
+    for i in range(n_file):
+        with open(os.path.join(data_dir, 'sentences_sel/sentences_sel_{}.txt'.format(i)), 'w', encoding='utf8') as f:
+            f.writelines(sents[i * n_line:(i + 1) * n_line])
+
+
+def init_data_by_json(data_dir='../data/xiaofang/', early_return=False, random_state=29):
+    """Read the upstream Doccano corpus and optionally export a single BIO file for the parser."""
+    def _json_pretty_dump(dicts, path):
+        with open(path, 'w', encoding='utf8') as fp:
+            # json.dump(dicts, fp, ensure_ascii=False)
+            jstr = json.dumps(dicts, ensure_ascii=False)
+            replaces = [('}, ', '\n},\n'), ('[{', '[\n{'), ('}]', '\n}\n]'), ('", "', '",\n"'), ('], "', '],\n"'),
+                        ('{"', '{\n"'), ('"text', '    "text'), ('"label', '    "label'), ('"slabel', '    "slabel')]
+            for r1, r2 in replaces:
+                jstr = jstr.replace(r1, r2)
+            fp.write(jstr)
+
+    # Read & parse json
+    pathjoin = os.path.join
+
+    # # ========== jsonl merge to one
+    # seqs, labels = [], []
+    # for fn in os.listdir(pathjoin(data_dir, 'bak-jsons')):
+    #     if '.json' in fn and 'all.json' not in fn:
+    #         print(f'Read {fn} ...')
+    #         ffn = pathjoin(data_dir, 'bak-jsons', fn)  # full file name
+    #         with open(ffn, 'r', encoding='utf8') as fp:
+    #             lines = fp.readlines()
+    #         dicts = [json.loads(l) for l in lines]
+    #         dicts = [d for d in dicts if d['labels']]  # filter out non-labeled sentences
+    #         seqs1, labels1 = list(zip(*[(d['text'], d['labels']) for d in dicts]))
+    #         seqs.extend(seqs1)
+    #         labels.extend(labels1)
+    # dicts = []
+    # for seq, label in zip(seqs, labels):
+    #     label.sort(key=lambda t: t[0])
+    #     dicts.append({'text_id': str_hash(seq), 'text': seq, 'label': label, 'slabel': label_iit_to_slabel(label, seq)})
+    # with open(os.path.join(data_dir, 'sentences_all.json'), 'w', encoding='utf8') as fp:
+    #     json.dump(dicts, fp, ensure_ascii=False, indent=4) # need prettify
+    # exit()
+
+    fn = 'sentences_all.json'
+    print(f'Read {fn}...')
+    with open(pathjoin(data_dir, fn), 'r', encoding='utf8') as fp:
+        dicts = json.load(fp)
+        dicts = [d for d in dicts if d['label']]
+    seq_ids = [d['text_id'] for d in dicts]
+    seqs = [d['text'] for d in dicts]
+    labels = [d['label'] for d in dicts]  # label_iit
+    slabels = [d['slabel'] for d in dicts]
+
+    assert all('[' not in seq and ']' not in seq for seq in seqs), "!A seq contains '[' or ']'"
+    seq_hashs = [str_hash(s) for s in seqs]
+    seq_ids_set, seq_hashs_set = set(seq_ids), set(seq_hashs)
+    assert len(seq_ids) == len(seq_ids_set) == len(seq_hashs) == len(seq_hashs_set), '!Hash collision occurs'
+
+    # Update
+    need_update = False
+    for i in range(len(seqs)):
+        seq, label, slabel = seqs[i], labels[i], slabels[i]
+        from ruleparse import TAGS
+        assert all(t1 in TAGS for _, _, t1 in label), f'!Invalid tag in seq #{seq_ids[i]}: {label}'
+
+        # update by slabel
+        seq_1, label_1 = slabel_to_seq_label_iit(slabel, to_full_label=False)
+        label_1 = [list(l1) for l1 in label_1]  # [[], [], ...]
+        assert seq_1 == seq  # test
+        if seq_1 != seq or label_1 != label:
+            s = 'seq ' if seq_1 != seq else ''
+            s += 'label' if label_1 != label else ''
+            print(f'\tUpdate seq #{seq_ids[i]} by slabel:', s)
+            dicts[i]['text'] = seq_1
+            dicts[i]['label'] = label_1
+            need_update = True
+
+    # hash update
+    for d in dicts:
+        tid = str_hash(d['text'])
+        if tid != d['text_id']:
+            print(f"Text_id (hash) update: #{d['text_id']} -> #{tid}")
+            d['text_id'] = tid
+            need_update = True
+
+    if need_update:
+        seq_ids = [d['text_id'] for d in dicts]
+        seqs = [d['text'] for d in dicts]
+        labels = [d['label'] for d in dicts]
+        slabels = [d['slabel'] for d in dicts]
+
+        sent_path = pathjoin(data_dir, 'sentences_all.json')
+        sent_bak_path = pathjoin(data_dir, 'sentences_all.json.bak')
+        os.replace(sent_path, sent_bak_path)
+        _json_pretty_dump(dicts, sent_path)
+        print('Update & backup json files successfully.')
+
+    if early_return:
+        return seqs, labels, dicts
+
+    # The upstream parser has its own JSON corpus. Keep its export separate from the QA corpus.
+    seqs, labels = shuffle(seqs, labels, random_state=random_state)
+    all_tags = set()
+    directory = Path(data_dir)
+    with (directory / "sentences_all.bio.txt").open("w", encoding="utf-8") as stream:
+        for sentence, spans in zip(seqs, labels):
+            tokens, roles = clean_seq_label(list(sentence), label_iit_to_bio(spans, sentence))
+            all_tags.update(roles)
+            stream.write(" ".join(f"{token}/{tag}" for token, tag in zip(tokens, roles)) + "\n")
+    tag_order = (directory / "tags.txt").read_text(encoding="utf-8-sig").splitlines()
+    ordered = [tag for tag in tag_order if tag in all_tags] + sorted(all_tags.difference(tag_order))
+    (directory / "sentences_all.bio.tags.txt").write_text("\n".join(ordered) + "\n", encoding="utf-8")
+
+    return seqs, labels, dicts
+
+
+def get_data_by_text(data_dir='../data/xiaofang/', dataset_name='text'):
+    """ 根据sentences.txt返回seq, labels; sentences.txt中每一行都是slabel """
+    if dataset_name == 'text':
+        dataset_name = 'sentences.txt'
+    with open(data_dir + dataset_name, 'r', encoding='utf8') as fp:
+        slabels = fp.readlines()
+    slabels = [sl.strip() for sl in slabels if sl.strip() and not sl.startswith('--') and not sl.startswith('seq  :')]
+    seqs, labels = zip(*[slabel_to_seq_label_iit(sl.strip('\n')) for sl in slabels if sl.strip()])
+    return seqs, labels
+
+
+def seq_data_loader(dataset_name, file_name = 'sentences.txt'):
+    if dataset_name == 'json':
+        seqs, labels, _ = init_data_by_json(early_return=True)
+        return zip(seqs, labels)
+
+    seqs, labels = get_data_by_text(dataset_name=dataset_name)
+    return zip(seqs, labels)
+
+
+def clean_seq_label(seq: list, label: list):
+    """label: label_bio"""
+    # seq_, label_ = dict_seqs[x][i], dict_labels[x][i]
+    assert len(seq) == len(label)
+    seq_label = list(zip(seq, label))
+
+    for i, (s, l) in enumerate(seq_label):  # remove space
+        if not s.strip():
+            if l[0] == 'B' and i < len(seq_label) - 1 and l[1:] == seq_label[i + 1][1][1:]:
+                seq_label[i + 1] = (seq_label[i + 1][0], l)
+            seq_label[i] = None
+
+    for i in range(len(seq_label)):  # left strip
+        if seq_label[i] is None:
+            continue
+        if seq_label[i][1] == 'O':
+            seq_label[i] = None
+        else:
+            break
+
+    for i in range(len(seq_label) - 1, -1, -1):  # right strip
+        if seq_label[i] is None:
+            continue
+        if seq_label[i][1] == 'O':
+            seq_label[i] = None
+        else:
+            break
+
+    seq_label = [sl for sl in seq_label if sl]
+    seq, label = list(zip(*seq_label))
+
+    assert len(seq) == len(label)
+
+    if label[0][0] == 'I':
+        label = list(label)  # tuple -> list
+        label[0] = 'B' + label[0][1:]
+
+    return seq, label
+
+
+# Seq-label
+def label_iit_to_bio(label_iit, seq):
+    """ use BIO tags
+    :param label_iit: e.g., [[9, 11, 'sobj'], [11, 14, 'obj'], [18, 22, 'prop'], [22, 26, 'cmp'], [26, 29, 'Rprop']]
+    :return:  e.g., ['O',...,'B-obj','I-obj',...]
+    """
+    seq_len = len(seq)
+    label_bio = ['O'] * seq_len
+    for t in label_iit:
+        i, j = t[0], t[1]  # start/end index
+        if j > seq_len:
+            j = seq_len
+            print(f'!Index Error (ignore): get {t} in len={seq_len} sentence "{seq}"')
+
+        label_bio[i] = 'B-' + t[2]
+        for k in range(i + 1, j):
+            label_bio[k] = 'I-' + t[2]
+
+    return label_bio
+
+
+def label_bio_to_iit(label_bio, seq=None):
+    """
+    :param label_bio: e.g., ['O',...,'B-obj','I-obj',...]
+    :param seq: e.g.,['示','例','句','子'], use for checking & warning
+    :return:  e.g.,[[9, 11, 'sobj'], [11, 14, 'obj'], [18, 22, 'prop'], [22, 26, 'cmp'], [26, 29, 'Rprop']]
+    """
+    if seq:
+        if len(label_bio) != len(seq):
+            print(f'!Error: label/seq len mismatch ({len(label_bio)}/{len(seq)}), label: {label_bio}, seq: {seq}')
+            if len(label_bio) > len(seq):
+                label_bio = label_bio[:len(seq)]
+            elif len(label_bio) < len(seq):
+                pass
+
+    label_iit = []
+    i = 0
+    while i < len(label_bio):
+        if label_bio[i].startswith('B-'):
+            t = [i, i + 1, label_bio[i][2:]]
+            i += 1
+            while i < len(label_bio) and label_bio[i].startswith('I-'):
+                t[1] += 1
+                i += 1
+            label_iit.append(t)
+        else:
+            i += 1
+
+    return label_iit
+
+
+def label_iit_to_wt(label_iit, seq, to_full_label=True):
+    """label_wt (word-tag): [(words, tag),(words,tag),...] (for nltk) """
+    label_iit.sort(key=lambda t: t[0])
+
+    if to_full_label:
+        label_iit = get_full_label_iit(label_iit, seq)
+
+    flabel_wt = [(seq[i:j], t) for i, j, t in label_iit]
+    return flabel_wt
+
+
+def label_wt_to_iit(flabel_wt, seq_=None, to_full_label=True):
+    ws, ts = list(zip(*flabel_wt))
+    seq = ''.join(ws)
+    if seq_:
+        assert seq == seq_
+
+    label_iit = flabel_wt.copy()
+    for k in range(len(label_iit)):
+        w, t = label_iit[k]
+        i = label_iit[k - 1][1] if k > 0 else 0
+        j = i + len(w)
+        label_iit[k] = (i, j, t)
+
+    assert all(seq[i1:j1] == flabel_wt[i][0] for i, (i1, j1, t) in enumerate(label_iit))
+
+    if not to_full_label:
+        for i in range(len(label_iit) - 1, -1, -1):
+            if label_iit[i][2] == 'O':
+                del label_iit[i]
+
+    if seq_:
+        return label_iit
+    else:
+        return label_iit, seq
+
+
+def label_iit_to_slabel(label_iit, seq):
+    """ input label is label_iit [(i,j,tag),..]
+    slabel: combine seq and label together, e.g
+            [不直度/obj]和[失圆度/obj]的[允许偏差/prop][不应大于/cmp][8mm/Rprop]
+    """
+    label_wt = label_iit_to_wt(label_iit, seq)
+    return label_wt_to_slabel(label_wt)
+
+
+def label_wt_to_slabel(label_wt):
+    """ slabel: '[不直度/obj]和[失圆度/obj]的[允许偏差/prop][不应大于/cmp][8mm/Rprop]' """
+
+    seq = []
+    for word, tag in label_wt:
+        if tag != 'O':
+            seq.append(f'[{word}/{tag}]')
+        else:
+            seq.append(word)
+
+    seq = ''.join(seq)
+    return seq
+
+
+def slabel_to_label_wt(slabel: str, to_full_label=True):
+    """ slabel: '[贯穿孔口/obj]的[防火封堵/prop]应[直径/prop][不大于/cmp]'
+        to_full_label: contains [word/O] """
+
+    label_wt = []
+
+    pattern = r'\[.+?/[A-Za-z]+?\]'  # [word/tag], non-greedy
+    match = re.search(pattern, slabel)
+    while match:
+        i, j = match.span()
+        if i > 0:
+            if to_full_label:
+                s = slabel[:i]
+                if s:
+                    label_wt.append((s, 'O'))
+            slabel = slabel[i:]
+            j, i = j - i, 0
+
+        s = slabel[1:j - 1]
+        idx = s.rindex('/')
+        w, t = s[:idx], s[idx + 1:]
+        label_wt.append((w, t))
+
+        slabel = slabel[j:]
+        match = re.search(pattern, slabel)
+
+    if slabel and to_full_label:
+        if slabel:
+            label_wt.append((slabel, 'O'))
+
+    return label_wt
+
+
+def slabel_to_seq_label_iit(slabel: str, to_full_label=True):
+    flabel_wt = slabel_to_label_wt(slabel, True)
+    label_iit, seq = label_wt_to_iit(flabel_wt, to_full_label=to_full_label)
+
+    return seq, label_iit
+
+
+def get_full_label_iit(label_iit, seq):
+    """ full_label_iit: [((i1,j1),tag),((i2,j2),tag),...], and j(k)=i(k+1) """
+
+    flabel_iit = [(-1, 0, 'O')]
+    for i, j, tag in label_iit:
+        i1, j1, _ = flabel_iit[-1]
+        if i != j1:
+            flabel_iit.append((j1, i, 'O'))
+        flabel_iit.append((i, j, tag))
+    del flabel_iit[0]
+
+    sql = len(seq)
+    if flabel_iit[-1][1] != sql:
+        flabel_iit.append((flabel_iit[-1][1], sql, 'O'))
+        # print(f'***Full label add right O, seq: {seq}')
+
+    return flabel_iit
+
+
+def _measure_sentence_distribution():
+    def _get_doc_index(seq1):
+        for i, doc in enumerate(docs):
+            if seq1 in docs[i]:
+                return i
+
+        if len(seq1) <= 20:
+            print(f'  Cannot find seq: {seq1}')
+            return -1
+        else:
+            if len(seq1) % 2:
+                return _get_doc_index(seq1[:-5])
+            else:
+                return _get_doc_index(seq1[5:])
+
+    doc_sep = '\n\n#=====\n\n'
+    with open('/Users/ZhouYucheng/Documents/硕士/Researches/自动合规性审查-NSFC/Data/xiaofang/processed/xiaofang.txt', 'r',
+              encoding='utf8') as fp:
+        docs = fp.read().split(doc_sep)
+    for i, doc in enumerate(docs):
+        d = ' '.join(doc.split('\n'))
+        d = d.replace('0 . ', '0.')
+        docs[i] = d
+
+    seqs, labels, dicts = init_data_by_json(early_return=True)
+
+    print('Calculate doc index...')
+    idxs = [_get_doc_index(seq) for seq in seqs]
+    print(idxs)
+    from collections import Counter
+    counts = Counter(idxs)
+    print(counts)
+    print(f'Doc count: {len(counts) - 1}')
+    return seqs, idxs, counts
+
+
+def _test_random_state():
+    msgs = ''
+    for rs in range(10):
+        print(f'\nChecking result ... (random_state={rs})')
+        corpus = Corpus('../data/xiaofang', 125, seed=rs)
+        check, tags_df = corpus.check_tags_stratify(print_result=True)
+        print('\n\n')
+        r_min, r_max = min(tags_df['train-val-ratio']), max(tags_df['train-val-ratio'])
+        if r_min == 0 or str(r_max) == 'inf':
+            continue
+        r_mm = r_max / r_min
+        m = f"{rs}\t{r_min} \t{r_max} \t{r_mm:.3f}\n"
+        msgs += m
+
+    print('random states have non-inf ratios:')
+    print(msgs)
+
+
+if __name__ == '__main__':
+    process_xiaofang_data()
+    select_xiaofang_sentence()
+    # _measure_sentence_distribution()  # 46 docs (611 sentences)
+    # _test_random_state()
+    sys.exit()
+
+    init_data_by_json()
+    check_result = True
+    if check_result:
+        print('\nChecking result ...')
+        corpus = Corpus('../data/xiaofang', 125)
+        check, tags_df = corpus.check_tags_stratify(print_result=True)
+        assert check, 'check failed, consider change random_state in init_data_by_json'
+
+"""
+-Sequence and label
+seq:            str of a sequence (sentence)
+label_iit:      [(i,j,tag), (i,j,tag),...]
+label_bio:      ['O',...,'B-obj','I-obj',...]
+label_wt:       [(word,tag),(word,tag),(word,tag),..]
+slabel:         str of seq & label (combined): '[word/tag][word/tag]xxx[word/tag]...'
+
+full_label_:    contains the whole seq including O words, e.g, in label_iit, j(k)=i(k+1)
+"""

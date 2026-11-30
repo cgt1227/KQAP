@@ -1,0 +1,15 @@
+O
+B-sobj
+I-sobj
+B-obj
+I-obj
+B-cmp
+I-cmp
+B-prop
+I-prop
+B-Rprop
+I-Rprop
+B-ARprop
+I-ARprop
+B-SRprop
+I-SRprop

@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>质量管理智能问答系统</title>
+    <style>
+        body {
+            font-family: Arial, sans-serif;
+        }
+        .container {
+            display: flex;
+            justify-content: space-between;
+            padding-top: 20px;
+        }
+        .half {
+            flex: 1;
+            padding: 10px;
+        }
+        .half-right {
+            flex: 1;
+            padding: 10px;
+            margin-top: 10px; /* 调整右侧内容的上间距 */
+        }
+        .loader {
+            border: 6px solid #f3f3f3;
+            border-top: 6px solid #3498db;
+            border-radius: 50%;
+            width: 50px;
+            height: 50px;
+            animation: spin 1s linear infinite;
+            display: none;
+        }
+        @keyframes spin {
+            0% { transform: rotate(0deg); }
+            100% { transform: rotate(360deg); }
+        }
+        h1.system-title {
+            text-align: center;
+            margin-bottom: 20px;
+        }
+        h1.section-title {
+            font-size: 24px;
+            margin-top: 1px;
+        }
+        img.ontology-image {
+            display: block;
+            margin: 0 auto 1px;
+            width: 90%;
+            height: auto;
+        }
+        input[type="text"] {
+            width: 80%; /* 修改输入框宽度 */
+            padding: 5px;
+            margin-bottom: 5px;
+            box-sizing: border-box; /* 确保 padding 不会影响宽度计算 */
+        }
+        input[type="submit"] {
+            padding: 10px 20px;
+        }
+    </style>
+</head>
+<body>
+    <h1 class="system-title">质量管理智能问答系统</h1>
+    <img src="{{ url_for('static', filename='R.jpg') }}" alt="本体图片" class="ontology-image">
+    <div class="container">
+        <div class="half">
+            <h1 class="section-title">质量诊断</h1>
+            <form id="userForm">
+                <label for="input">请输入查询语言：</label><br>
+                <input type="text" id="input" name="input" required><br><br>
+                <label for="plan_value">设计值（可选）：</label><br>
+                <input type="text" id="plan_value" name="plan_value"><br><br>
+                <input type="submit" value="提交">
+            </form>
+            <hr>
+            <h2>诊断结果：</h2>
+            <div id="result_loader" class="loader"></div>
+            <pre id="result"></pre>
+        </div>
+        <div class="half-right">
+            <h1 class="section-title">检验方法问询</h1>
+            <form id="inquiryForm">
+                <label for="inquiry_input">请输入查询语言：</label><br>
+                <input type="text" id="inquiry_input" name="input" required><br><br>
+                <input type="submit" value="提交">
+            </form>
+            <hr>
+            <h2>问询结果：</h2>
+            <div id="inquiry_loader" class="loader"></div>
+            <pre id="inquiry_result"></pre>
+        </div>
+    </div>
+    <script>
+        document.getElementById('userForm').addEventListener('submit', function(event) {
+            event.preventDefault();
+            handleFormSubmission(event.target, '/process', 'result', 'result_loader');
+        });
+        document.getElementById('inquiryForm').addEventListener('submit', function(event) {
+            event.preventDefault();
+            handleFormSubmission(event.target, '/inquiry', 'inquiry_result', 'inquiry_loader');
+        });
+
+        function handleFormSubmission(form, url, resultId, loaderId) {
+            let formData = new FormData(form);
+            let xhr = new XMLHttpRequest();
+            let resultElement = document.getElementById(resultId);
+            let loaderElement = document.getElementById(loaderId);
+
+            resultElement.style.display = 'none';
+            loaderElement.style.display = 'block';
+
+            xhr.open('POST', url, true);
+            xhr.onreadystatechange = function() {
+                if (xhr.readyState === XMLHttpRequest.DONE) {
+                    loaderElement.style.display = 'none';
+                    resultElement.style.display = 'block';
+                    try {
+                        const response = JSON.parse(xhr.responseText);
+                        resultElement.textContent = response.output || response.message;
+                    } catch (e) {
+                        resultElement.textContent = "查询服务未返回可读取的结果";
+                    }
+                }
+            };
+            xhr.send(new URLSearchParams(formData));
+        }
+    </script>
+</body>
+</html>

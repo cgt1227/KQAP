@@ -1,0 +1,53 @@
+[
+  {
+    "expected_template": 1,
+    "mode": "diagnosis",
+    "question": "钢平台的平台支柱的弯曲矢高是20mm",
+    "annotation": "[钢平台/sobj]的[平台支柱/obj]的[弯曲矢高/prop][是/cmp][20mm/Rprop]",
+    "design_value": "18mm"
+  },
+  {
+    "expected_template": 2,
+    "mode": "diagnosis",
+    "question": "多节柱的铣平面至第一安装孔距离是300mm",
+    "annotation": "[多节/SRprop][柱/sobj]的[铣平面/obj]至[第一安装孔/obj][距离/prop][是/cmp][300mm/Rprop]",
+    "design_value": "300mm"
+  },
+  {
+    "expected_template": 3,
+    "mode": "diagnosis",
+    "question": "端部高度大于2000mm的焊接实腹钢梁的端部高度是2500mm",
+    "annotation": "[端部/obj][高度/prop][大于/cmp][2000mm/SRprop]的[焊接实腹/SRprop][钢梁/sobj]的[端部/obj][高度/prop][是/cmp][2500mm/Rprop]",
+    "design_value": "2500mm"
+  },
+  {
+    "expected_template": 4,
+    "mode": "diagnosis",
+    "question": "卫生间的地面坡度应以1%坡向地漏",
+    "annotation": "[卫生间/sobj]的[地面/obj][坡度/prop][应以/cmp][1%坡向/Rprop][地漏/obj]"
+  },
+  {
+    "expected_template": 5,
+    "mode": "inspection",
+    "question": "钢平台的平台支柱弯曲矢高允许偏差的检验方法是什么",
+    "annotation": "[钢平台/sobj]的[平台支柱/obj][弯曲矢高/prop][允许偏差/prop]的[检验方法/Rprop][是什么/cmp]"
+  },
+  {
+    "expected_template": 6,
+    "mode": "inspection",
+    "question": "端部有凸缘支座板的焊接实腹钢梁的长度允许偏差的检验方法是什么",
+    "annotation": "[端部有凸缘支座板/ARprop]的[焊接实腹/ARprop][钢梁/obj]的[长度/prop][允许偏差/prop]的[检验方法/Rprop][是什么/cmp]"
+  },
+  {
+    "expected_template": 7,
+    "mode": "inspection",
+    "question": "牛腿端孔到柱轴线的距离大于1000mm的多节钢柱，牛腿的翘曲允许偏差如何检验？",
+    "annotation": "[牛腿端孔/obj]到[柱轴线/prop]的[距离/prop][大于/cmp][1000mm/SRprop]的[多节/SRprop][钢柱/sobj]，[牛腿/obj]的[翘曲/prop][允许偏差/prop][如何/cmp][检验/Rprop]？"
+  },
+  {
+    "expected_template": 8,
+    "mode": "inspection",
+    "question": "多节柱的铣平面至第一安装孔距离允许偏差的检验方法是什么",
+    "annotation": "[多节/SRprop][柱/sobj]的[铣平面/obj]至[第一安装孔/obj][距离/prop][允许偏差/prop]的[检验方法/Rprop][是什么/cmp]"
+  }
+]
