@@ -8,7 +8,7 @@ import torch
 
 from data import ROOT, Span
 
-
+#加载分词器、加载好权重的模型、标签表
 @lru_cache(maxsize=1)
 def load_tagger():
     from transformers import BertConfig, BertTokenizer
@@ -24,7 +24,7 @@ def load_tagger():
     model.load_state_dict(torch.load(weights, weights_only=True, map_location="cpu"), strict=True)
     return tokenizer, model.eval(), tags
 
-
+#给成分打标签
 @torch.inference_mode()
 def annotate(text):
     from data import label_bio_to_iit
@@ -43,13 +43,13 @@ def annotate(text):
     return [Span("".join(tokens[i:j]).replace("##", ""), tag)
             for i, j, tag in label_bio_to_iit(roles, tokens)]
 
-
+#去掉问句，便于标注
 def annotate_question(mode, question):
     if mode == "inspection":
         question = re.sub(r"(?:是什么|有哪些|是什么呢|是什么方法)[？?。!！\s]*$", "", question)
     return annotate(question)
 
-
+#批量处理脚本
 @torch.inference_mode()
 def test():
     """对 test 目录的语句批量标注，并写入原有格式的预测日志。"""

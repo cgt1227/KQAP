@@ -179,7 +179,7 @@ class QueryBuilder:
 def where_clause(conditions):
     return "\nWHERE " + " AND ".join(conditions) if conditions else ""
 
-
+#选出一个查询模板，把句子里的构件和属性填进去，生成一条可以交给 Neo4j 执行的查询语句
 def prepare_template(mode, spans, templates, index=None):
     from data import question_spans
     from train_template_classifier import predict
